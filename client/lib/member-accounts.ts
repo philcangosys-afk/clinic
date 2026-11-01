@@ -13,8 +13,24 @@ import { supabase } from "@/lib/supabase";
  * 400 بنصٍّ عربيّ مفهوم («البريد مستخدم»، «كلمة المرور قصيرة»)، وبدون هذا
  * الاستخراج يرى المستخدم «Edge Function returned a non-2xx status code».
  */
+const isUnauthorized = (error: unknown, data: unknown) =>
+  (error as { context?: { status?: number } } | null)?.context?.status === 401 ||
+  (data as { error?: unknown } | null)?.error === "Unauthorized";
+
 export async function callAdminUsers<T = any>(body: Record<string, unknown>): Promise<T> {
-  const { data, error } = await supabase.functions.invoke("admin-users", { body });
+  let { data, error } = await supabase.functions.invoke("admin-users", { body });
+  // «Unauthorized» = الدالّة لم تتحقّق من رمز الجلسة (انتهى أو تعذّر تجديده —
+  // كأن تبقى النافذة مفتوحة طويلًا أو تتعثّر القاعدة لحظةً). يُجدَّد الرمز
+  // ويُعاد الطلب مرّةً واحدة قبل إظهار الخطأ.
+  if (isUnauthorized(error, data)) {
+    const refreshed = await supabase.auth.refreshSession();
+    if (!refreshed.error && refreshed.data.session) {
+      ({ data, error } = await supabase.functions.invoke("admin-users", { body }));
+    }
+    if (isUnauthorized(error, data)) {
+      throw new Error("انتهت جلسة دخولك أو تعذّر التحقّق منها — سجّل الخروج ثمّ الدخول وأعد المحاولة");
+    }
+  }
   if (error || (data as any)?.error) {
     let payload: any = data;
     // `context` استجابةٌ في أغلب إصدارات `supabase-js` وكائنٌ عاديّ في بعضها،
