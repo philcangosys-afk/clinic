@@ -232,10 +232,16 @@ export default function BusinessDayPanel() {
   });
 
   /** يفتح يوميةً من السجلّ: تاريخها ثمّ هي نفسها، ويصعد إلى بياناتها. */
-  const openDay = (row: { business_day_id: string; business_date: string }, userId?: string | null) => {
+  const openDay = (
+    row: { business_day_id: string; business_date: string },
+    userId?: string | null,
+    doctorName?: string | null,
+  ) => {
     setSelectedDate(row.business_date);
     setPickedDayId(row.business_day_id);
     setIssuerFilter(userId ?? ALL_ISSUERS);
+    // فلتر «الطبيب» في فواتير اليومية يطابق بالاسم (كما في v_business_day_invoices)
+    setDoctorFilter(doctorName ?? ALL_DOCTORS);
     topRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
@@ -859,6 +865,7 @@ function shiftDate(iso: string, days: number) {
 }
 
 const ALL_USERS = "__all__";
+const ALL_HISTORY_DOCTORS = "__all_doctors__";
 
 /**
  * ═══ سجلّ اليوميات ═══════════════════════════════════════════════════════════
@@ -869,6 +876,10 @@ const ALL_USERS = "__all__";
  * فلتر المستخدم يطابق يوميةً **فتحها أو أقفلها أو أصدر فيها فاتورة** — اليومية
  * على مستوى المنشأة يعمل فيها أكثر من موظّف، ومن أصدر فيها فاتورةً عمل عليها
  * وإن لم يفتحها. والضغط على صفٍّ يفتح اليومية نفسها أعلى الشاشة بكلّ بياناتها.
+ *
+ * فلتر الطبيب (0249): اليوميات التي فيها فواتيره، بأرقام فواتيره وحده — ومع
+ * المستخدم: فواتير ذلك المستخدم لذلك الطبيب. وسطر «الإجمالي» يجمع المدّة كلّها:
+ * دخل الطبيب في الفترة. وفتح يوميةٍ يفتحها على فواتير الطبيب نفسه.
  */
 function BusinessDayHistory({
   organizationId,
@@ -879,7 +890,11 @@ function BusinessDayHistory({
   organizationId: string;
   currentDate: string | null;
   shownId: string | null;
-  onOpen: (row: { business_day_id: string; business_date: string }, userId?: string | null) => void;
+  onOpen: (
+    row: { business_day_id: string; business_date: string },
+    userId?: string | null,
+    doctorName?: string | null,
+  ) => void;
 }) {
   const { calendarDisplay } = useLocaleSettings();
   const members = useMemberNames(organizationId);
@@ -887,10 +902,28 @@ function BusinessDayHistory({
   const [from, setFrom] = useState(() => shiftDate(today, -30));
   const [to, setTo] = useState(today);
   const [userId, setUserId] = useState(ALL_USERS);
+  const [doctorId, setDoctorId] = useState(ALL_HISTORY_DOCTORS);
   const invalid = Boolean(from && to && to < from);
 
+  // الأطباء المفعَّلون — لفلتر «الطبيب»
+  const doctors = useQuery({
+    queryKey: ["business-day-history-doctors", organizationId],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("doctors")
+        .select("id, name_ar")
+        .eq("organization_id", organizationId)
+        .eq("is_enabled", true)
+        .order("name_ar");
+      if (error) throw error;
+      return (data ?? []) as { id: string; name_ar: string }[];
+    },
+  });
+  const doctorName =
+    doctorId === ALL_HISTORY_DOCTORS ? null : (doctors.data ?? []).find((d) => d.id === doctorId)?.name_ar ?? null;
+
   const history = useQuery({
-    queryKey: ["business-day-history", organizationId, from, to, userId],
+    queryKey: ["business-day-history", organizationId, from, to, userId, doctorId],
     enabled: !invalid,
     retry: false,
     queryFn: async () => {
@@ -899,6 +932,8 @@ function BusinessDayHistory({
         p_from: from || null,
         p_to: to || null,
         p_user_id: userId === ALL_USERS ? null : userId,
+        // يُرسل حين يُختار طبيب فقط — فلا يتعطّل السجلّ قبل تنفيذ 0249
+        ...(doctorId === ALL_HISTORY_DOCTORS ? {} : { p_doctor_id: doctorId }),
       });
       if (error) throw error;
       return (data ?? []) as HistoryRow[];
@@ -909,6 +944,18 @@ function BusinessDayHistory({
     a[1].localeCompare(b[1], "ar"),
   );
 
+  // إجمالي المدّة المعروضة (دخل الطبيب أو المستخدم في الفترة)
+  const periodTotals = (history.data ?? []).reduce(
+    (acc, row) => ({
+      days: acc.days + (Number(row.invoices_count) > 0 ? 1 : 0),
+      invoices: acc.invoices + Number(row.invoices_count ?? 0),
+      net: acc.net + Number(row.net_amount ?? 0),
+      collected: acc.collected + Number(row.net_collected_amount ?? 0),
+      outstanding: acc.outstanding + Number(row.outstanding_amount ?? 0),
+    }),
+    { days: 0, invoices: 0, net: 0, collected: 0, outstanding: 0 },
+  );
+
   return (
     <Card>
       <CardHeader>
@@ -917,7 +964,8 @@ function BusinessDayHistory({
           اليوميات السابقة
         </CardTitle>
         <CardDescription>
-          اضغط أيّ يوميةٍ لتفتح بياناتها أعلى الشاشة. باختيار مستخدم تُعرض أرقام فواتيره هو وحده، وتُفتح اليومية على فواتيره.
+          اضغط أيّ يوميةٍ لتفتح بياناتها أعلى الشاشة. باختيار مستخدم أو طبيب تُعرض أرقام فواتيره هو وحده، وتُفتح
+          اليومية على فواتيره، ويجمع سطر «إجمالي المدّة» دخله في الفترة كلّها.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
@@ -941,6 +989,22 @@ function BusinessDayHistory({
                 {memberOptions.map(([id, name]) => (
                   <SelectItem key={id} value={id}>
                     {name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1">
+            <Label className="text-xs">الطبيب</Label>
+            <Select value={doctorId} onValueChange={setDoctorId}>
+              <SelectTrigger className="w-52">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_HISTORY_DOCTORS}>كل الأطباء</SelectItem>
+                {(doctors.data ?? []).map((d) => (
+                  <SelectItem key={d.id} value={d.id}>
+                    {d.name_ar}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -980,7 +1044,7 @@ function BusinessDayHistory({
                 <TableRow
                   key={row.business_day_id}
                   className={`cursor-pointer ${row.business_day_id === shownId ? "bg-primary/5" : ""}`}
-                  onClick={() => onOpen(row, userId === ALL_USERS ? null : userId)}
+                  onClick={() => onOpen(row, userId === ALL_USERS ? null : userId, doctorName)}
                 >
                   <TableCell className="whitespace-nowrap font-medium tabular-nums">رقم {row.day_number}</TableCell>
                   <TableCell className="whitespace-nowrap tabular-nums">
@@ -1020,6 +1084,28 @@ function BusinessDayHistory({
                   </TableCell>
                 </TableRow>
               ))}
+              <TableRow className="border-t-2 bg-muted/40 font-semibold hover:bg-muted/40">
+                <TableCell colSpan={6} className="text-sm">
+                  إجمالي المدّة{doctorName ? ` — ${doctorName}` : ""}
+                  {userId !== ALL_USERS ? ` — ${members.data?.get(userId) ?? "المستخدم"}` : ""}
+                  <span className="ms-2 text-xs font-normal text-muted-foreground">
+                    {from || "…"} ← {to || "…"} · {periodTotals.days} يومية فيها فواتير
+                  </span>
+                </TableCell>
+                <TableCell className="text-end tabular-nums">{periodTotals.invoices}</TableCell>
+                <TableCell className="whitespace-nowrap text-end tabular-nums">{formatAmount(periodTotals.net)}</TableCell>
+                <TableCell className="whitespace-nowrap text-end tabular-nums text-emerald-700">
+                  {formatAmount(periodTotals.collected)}
+                </TableCell>
+                <TableCell
+                  className={`whitespace-nowrap text-end tabular-nums ${
+                    periodTotals.outstanding > 0 ? "text-rose-600" : "text-muted-foreground"
+                  }`}
+                >
+                  {formatAmount(periodTotals.outstanding)}
+                </TableCell>
+                <TableCell />
+              </TableRow>
             </TableBody>
           </Table>
         )}
