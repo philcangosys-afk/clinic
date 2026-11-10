@@ -55,8 +55,10 @@ const SURFACES = [
   { key: "cervical", label: "عنقي" },
 ];
 
-// ترقيم FDI. الترتيب هنا هو ترتيب الفم كما يراه الطبيب: من اليمين لليسار
-// في الأعلى، ثم في الأسفل.
+// ترقيم FDI كما يراه الطبيب مواجهًا للمريض، باتّجاه عقارب الساعة:
+// الربع 1 (علويّ أيمن للمريض) على يسار الشاشة ← 2 ← 3 ← 4، وللّبنية 5 ← 6 ← 7 ← 8.
+// المصفوفات من يسار الشاشة إلى يمينها، والمخطّط يُرسم `dir="ltr"` — اتّجاه
+// الصفحة العربيّ كان يعكسه فيظهر 28 و65 على اليسار (شكوى الأطباء 10/11/2026).
 const PERMANENT = {
   upper: [
     ["18","17","16","15","14","13","12","11"],
@@ -202,7 +204,7 @@ export default function Odontogram({ patientId }: { patientId: string }) {
           {/* 0221: الأسنان مرسومةً بتيجانها وجذورها (كـKizen) — العلوية فوق
               والسفلية تحت، والحالة تلوّنها، والمحدَّد في إطارٍ أحمر. */}
           {!chart.isLoading && (
-            <div className="overflow-x-auto rounded-xl border bg-gradient-to-b from-slate-50 to-white py-3">
+            <div dir="ltr" className="overflow-x-auto rounded-xl border bg-gradient-to-b from-slate-50 to-white py-3">
               <TeethDefs />
               {(["upper", "lower"] as const).map((jaw) => (
                 <div
