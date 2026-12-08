@@ -58,7 +58,7 @@ const getCorsHeaders = () => {
   return {
     "Access-Control-Allow-Origin": appOrigin || currentOrigin || "*",
     "Access-Control-Allow-Headers":
-      "authorization, x-client-info, apikey, content-type, x-device-name",
+      "authorization, x-client-info, apikey, content-type, x-device-name, x-region",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     Vary: "Origin",
   };

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Send, ShieldAlert } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { ZATCA_FUNCTION_REGION } from "@/lib/zatca-auto";
 import { usePermissions } from "@/lib/permissions";
 import { useToast } from "@/hooks/use-toast";
 import { formatDateTime, useLocaleSettings } from "@/lib/locale";
@@ -95,6 +96,7 @@ export default function ZatcaInvoicePanel({ invoiceId }: { invoiceId: string }) 
           mode,
           ...(mode === "production" ? { productionConfirmation: phrase } : {}),
         },
+        region: ZATCA_FUNCTION_REGION,
       });
       if (error || data?.error) throw new Error(await readInvokeError(error, data));
       return data as { message?: string; status?: string; warnings?: Array<{ message?: string }> };

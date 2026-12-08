@@ -29,6 +29,12 @@ const MAX_ATTEMPTS = 60;
 const MAX_PER_CYCLE = 20;
 const GAP_MS = 1_500;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * منطقة تشغيل zatca-invoice (08/12/2026): من طوكيو (منطقة القاعدة) كانت بوّابة
+ * ZATCA تردّ 429/Cloudflare 1015 على كلّ طلب ولو طلبًا كلّ 5 دقائق، ومن
+ * فرانكفورت وصل الطلب. فرانكفورت أيضًا أقرب إلى الرياض.
+ */
+const ZATCA_FUNCTION_REGION = "eu-central-1";
 const REJECTED_MAX_ATTEMPTS = 8;
 const REJECTED_RETRY_MS = 3 * 60 * 60 * 1000;
 
@@ -96,7 +102,11 @@ Deno.serve(async (req) => {
     try {
       const response = await fetch(`${supabaseUrl}/functions/v1/zatca-invoice`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-zatca-cron-secret": secret },
+        headers: {
+          "Content-Type": "application/json",
+          "x-zatca-cron-secret": secret,
+          "x-region": ZATCA_FUNCTION_REGION,
+        },
         body: JSON.stringify({
           invoiceId: row.invoice_id,
           mode: "production",

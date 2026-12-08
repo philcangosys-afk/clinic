@@ -6,7 +6,14 @@
  * الإعداد، والنداء، وقراءة الخطأ بالعربية.
  */
 import { useQuery } from "@tanstack/react-query";
+import { FunctionRegion } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+
+/**
+ * منطقة تشغيل zatca-invoice (08/12/2026): كلّ إرسالٍ إلى ZATCA من فرانكفورت —
+ * من طوكيو كانت البوّابة تردّ 429 (Cloudflare 1015). يطابق zatca-auto-report.
+ */
+export const ZATCA_FUNCTION_REGION = FunctionRegion.EuCentral1;
 
 /** العبارة التي يشترطها الخادم لكلّ إرسالٍ إنتاجيّ — تُرسل آليًّا حين يُفعِّل المدير الإبلاغ التلقائيّ. */
 export const ZATCA_PRODUCTION_CONFIRMATION = "SUBMIT_REAL_ZATCA_INVOICE";
@@ -109,6 +116,7 @@ export async function resolveAmbiguousZatca(invoiceId: string): Promise<ZatcaRep
         action: "resolve_ambiguous",
         productionConfirmation: ZATCA_PRODUCTION_CONFIRMATION,
       },
+      region: ZATCA_FUNCTION_REGION,
     });
     if (error || data?.error) {
       const payload = await readZatcaPayload(error, data);
@@ -133,6 +141,7 @@ export async function reportInvoiceToZatca(invoiceId: string): Promise<ZatcaRepo
   try {
     const { data, error } = await supabase.functions.invoke("zatca-invoice", {
       body: { invoiceId, mode: "production", productionConfirmation: ZATCA_PRODUCTION_CONFIRMATION },
+      region: ZATCA_FUNCTION_REGION,
     });
     if (error || data?.error) {
       const payload = await readZatcaPayload(error, data);
