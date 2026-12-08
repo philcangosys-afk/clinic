@@ -256,9 +256,10 @@ async function resolveAmbiguousSubmission(admin: any, log: any, mode: ZatcaMode)
   const errorMessage = validation.message || responseText || `ZATCA HTTP ${zatcaResponse.status}`;
   // تحديد الطلبات: لم تصل إعادةُ الإرسال ZATCA — تبقى «غير محسومة» (نتيجة
   // الإرسال الأوّل ما زالت مجهولة) حتى يحين الموعد
-  if (isRateLimited(zatcaResponse.status, responseText)) {
-    const until = getRateLimitUntil(zatcaResponse, responseData);
-    const message = rateLimitMessage(until);
+  const gateway = gatewayRejection(zatcaResponse.status, responseText);
+  if (gateway) {
+    const until = getRateLimitUntil(zatcaResponse, responseData, gateway);
+    const message = rateLimitMessage(until, gateway);
     await touchLog(message, until);
     return respond(
       { error: `${message}. الفاتورة ما زالت «غير محسومة».`, status: "ambiguous", rate_limited: true, retry_after: until },
@@ -361,25 +362,50 @@ function getValidationResult(responseData: any) {
  * لا يُرسل شيءٌ إلى ZATCA من أيّ مسار (المتصفّح، المهمّة المجدولة، الضغط
  * اليدويّ) — فكلّ طلبٍ إضافيّ أثناء الحظر يمدّده.
  */
-const RATE_LIMIT_MARK = "ZATCA 429";
+const RATE_LIMIT_MARK = "ZATCA-GW";
 const RATE_LIMIT_MIN_MS = 2 * 60 * 1000;
-const RATE_LIMIT_MAX_MS = 15 * 60 * 1000;
+/** حجب جدار الحماية يدوم أطول من حدّ الطلبات — فلا يُطرق قبل ربع ساعة. */
+const GATEWAY_BLOCK_MIN_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX_MS = 30 * 60 * 1000;
 
-function isRateLimited(status: number, responseText: string) {
-  return status === 429 || (status >= 400 && /error\s*1015|you are being rate limited/i.test(responseText));
+type GatewayRejection = "429" | "403";
+
+/**
+ * ردٌّ من حافة Cloudflare لا من ZATCA (08/12/2026):
+ *   • 429 / Error 1015: تحديد عدد الطلبات.
+ *   • 4xx بصفحة HTML من Cloudflare («Attention Required! | Cloudflare» —
+ *     «Sorry, you have been blocked»): جدار الحماية حجب الطلب.
+ * في الحالتين لم يصل الطلبُ ZATCA: لا رفض للفاتورة ولا خطر تكرار. ردود ZATCA
+ * نفسها JSON (validationResults) لا HTML ولا ذكر فيها لـ Cloudflare.
+ * أمّا 5xx من Cloudflare (502…) فقد يكون الخادم عالج الطلب ⇒ «غير محسومة» كما هي.
+ */
+function gatewayRejection(status: number, responseText: string): GatewayRejection | null {
+  if (status === 429 || (status >= 400 && /error\s*(code:?\s*)?1015|you are being rate limited/i.test(responseText))) return "429";
+  if (status >= 400 && status < 500) {
+    const head = responseText.slice(0, 5000);
+    if (/^\s*</.test(head) || /cloudflare/i.test(head)) return "403";
+  }
+  return null;
 }
 
-function getRateLimitUntil(response: Response, responseData: any) {
+function getRateLimitUntil(response: Response, responseData: any, kind: GatewayRejection = "429") {
   const reported = [Number(response.headers.get("Retry-After")), Number(responseData?.retry_after)]
     .filter((seconds) => Number.isFinite(seconds) && seconds > 0)
     .map((seconds) => seconds * 1000);
-  const waitMs = Math.min(RATE_LIMIT_MAX_MS, Math.max(RATE_LIMIT_MIN_MS, ...reported));
+  const floor = kind === "403" ? GATEWAY_BLOCK_MIN_MS : RATE_LIMIT_MIN_MS;
+  const waitMs = Math.min(RATE_LIMIT_MAX_MS, Math.max(floor, ...reported));
   return new Date(Date.now() + waitMs).toISOString();
 }
 
-function rateLimitMessage(until: string) {
+function rateLimitMessage(until: string, kind?: GatewayRejection) {
   const minutes = Math.max(1, Math.ceil((Date.parse(until) - Date.now()) / 60_000));
-  return `${RATE_LIMIT_MARK} — بوّابة ZATCA تحدّ عدد الطلبات مؤقتًا؛ لم يُعالَج الطلب ولا خطر تكرار. يُعاد بعد نحو ${minutes} دقيقة — لا تضغط الإرسال مرارًا فذلك يمدّد الحظر`;
+  if (kind === "429") {
+    return `${RATE_LIMIT_MARK} 429 — بوّابة ZATCA تحدّ عدد الطلبات مؤقتًا؛ لم يُعالَج الطلب ولا خطر تكرار. يُعاد بعد نحو ${minutes} دقيقة — لا تضغط الإرسال مرارًا فذلك يمدّد الحظر`;
+  }
+  if (kind === "403") {
+    return `${RATE_LIMIT_MARK} 403 — جدار حماية بوّابة ZATCA (Cloudflare) حجب الطلب قبل وصوله؛ لم يُعالَج ولا خطر تكرار، والفاتورة ليست مرفوضة. يُعاد بعد نحو ${minutes} دقيقة — لا تضغط الإرسال مرارًا`;
+  }
+  return `${RATE_LIMIT_MARK} — بوّابة ZATCA ترفض طلباتنا مؤقتًا (حدّ الطلبات أو حجب Cloudflare). يُعاد بعد نحو ${minutes} دقيقة — لا تضغط الإرسال مرارًا`;
 }
 
 /** موعد انتهاء آخر تحديدٍ ساري (أو null) — يُفحص قبل أيّ اتصالٍ بـZATCA. */
@@ -1964,9 +1990,10 @@ Deno.serve(async (req) => {
       }
       // تحديد الطلبات: لم يصل ZATCA شيء ⇒ «تعذّر الإرسال» مع موعد إعادة،
       // والتسلسل يُحرَّر في finally بلا تقدّم ولا إيقاف (كفشل الاتصال قبل الإرسال)
-      if (isRateLimited(zatcaResponse.status, responseText)) {
-        const until = getRateLimitUntil(zatcaResponse, responseData);
-        const message = rateLimitMessage(until);
+      const gateway = gatewayRejection(zatcaResponse.status, responseText);
+      if (gateway) {
+        const until = getRateLimitUntil(zatcaResponse, responseData, gateway);
+        const message = rateLimitMessage(until, gateway);
         await saveLog({
           status: "failed",
           http_status: zatcaResponse.status,
@@ -1989,7 +2016,9 @@ Deno.serve(async (req) => {
 
       const httpAccepted = [200, 202].includes(zatcaResponse.status);
       const validation = getValidationResult(responseData);
-      const accepted = httpAccepted && validation.accepted;
+      const accepted =
+        (httpAccepted && validation.accepted) ||
+        isAlreadySubmittedResponse(zatcaResponse.status, responseText, responseData);
       const retryable = zatcaResponse.status >= 500;
       const submittedAt = new Date().toISOString();
 
