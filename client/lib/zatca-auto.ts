@@ -81,7 +81,17 @@ export type ZatcaReportResult = {
   message: string;
   /** نتيجةٌ غير محسومة تُوقف الجهاز حتى المراجعة — لا يُعاد الإرسال بعدها آليًّا. */
   ambiguous?: boolean;
+  /** بوّابة ZATCA تحدّ الطلبات (429): لم يُرسل شيء — يتوقّف كلّ إرسالٍ حتى الموعد. */
+  rateLimited?: boolean;
 };
+
+/** جسم ردّ الدالّة ولو كان خطأ HTTP (يأتي في context لا في data). */
+async function readZatcaPayload(error: unknown, data: any) {
+  if (data?.error || data?.status) return data;
+  const context = (error as { context?: Response } | null)?.context;
+  if (!context) return data;
+  return (await context.clone().json().catch(() => null)) ?? data;
+}
 
 /**
  * حسم فاتورةٍ «غير محسومة» بإعادة إرسال المستند الموقّع نفسه (0224).
@@ -101,15 +111,14 @@ export async function resolveAmbiguousZatca(invoiceId: string): Promise<ZatcaRep
       },
     });
     if (error || data?.error) {
-      let payload = data;
-      const context = (error as { context?: Response } | null)?.context;
-      if (!payload?.error && context) payload = await context.clone().json().catch(() => null);
+      const payload = await readZatcaPayload(error, data);
       const message = await readZatcaInvokeError(error, data);
       return {
         ok: false,
         status: payload?.status,
         message,
         ambiguous: payload?.status === "ambiguous",
+        rateLimited: payload?.rate_limited === true,
         resolved: Boolean(payload?.resolved),
       };
     }
@@ -126,9 +135,10 @@ export async function reportInvoiceToZatca(invoiceId: string): Promise<ZatcaRepo
       body: { invoiceId, mode: "production", productionConfirmation: ZATCA_PRODUCTION_CONFIRMATION },
     });
     if (error || data?.error) {
+      const payload = await readZatcaPayload(error, data);
       const message = await readZatcaInvokeError(error, data);
-      const ambiguous = data?.status === "ambiguous" || /غير محسوم/.test(message);
-      return { ok: false, status: data?.status, message, ambiguous };
+      const ambiguous = payload?.status === "ambiguous" || /غير محسوم/.test(message);
+      return { ok: false, status: payload?.status, message, ambiguous, rateLimited: payload?.rate_limited === true };
     }
     return { ok: true, status: data?.status, message: data?.message ?? "أُبلغت ZATCA بالفاتورة" };
   } catch (error) {

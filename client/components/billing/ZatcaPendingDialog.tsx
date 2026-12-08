@@ -111,6 +111,7 @@ export default function ZatcaPendingDialog({
     setBulk({ done: 0, total: queue.length });
     let ok = 0;
     let failed = 0;
+    let rateLimitMessage: string | null = null;
     for (const [index, row] of queue.entries()) {
       setSendingId(row.invoice_id);
       const result = await reportInvoiceToZatca(row.invoice_id);
@@ -118,6 +119,10 @@ export default function ZatcaPendingDialog({
       else failed += 1;
       setBulk({ done: index + 1, total: queue.length });
       if (result.ambiguous) break;
+      if (result.rateLimited) {
+        rateLimitMessage = result.message;
+        break;
+      }
     }
     setSendingId(null);
     setBulk(null);
@@ -125,7 +130,11 @@ export default function ZatcaPendingDialog({
     toast({
       variant: failed ? "destructive" : "default",
       title: `أُبلغت ${ok} فاتورة${failed ? ` — وتعذّرت ${failed}` : ""}`,
-      description: failed ? "سبب كلّ فاتورة في عمود «آخر خطأ»." : undefined,
+      description: rateLimitMessage
+        ? `توقّف الإرسال: ${rateLimitMessage}`
+        : failed
+          ? "سبب كلّ فاتورة في عمود «آخر خطأ»."
+          : undefined,
     });
   };
 

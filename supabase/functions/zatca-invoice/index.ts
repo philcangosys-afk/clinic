@@ -151,13 +151,14 @@ async function resolveAmbiguousSubmission(admin: any, log: any, mode: ZatcaMode)
     return respond({ error: "بيانات اعتماد ZATCA غير مكتملة", status: "ambiguous" }, 409);
   }
 
-  const touchLog = async (message: string) => {
+  const touchLog = async (message: string, retryAfter?: string) => {
     await admin
       .from("zatca_invoice_submission_logs")
       .update({
         last_error: message,
         attempt_count: Number(log.attempt_count ?? 1) + 1,
         updated_at: new Date().toISOString(),
+        ...(retryAfter ? { retry_after: retryAfter } : {}),
       })
       .eq("id", log.id);
   };
@@ -253,7 +254,18 @@ async function resolveAmbiguousSubmission(admin: any, log: any, mode: ZatcaMode)
   }
 
   const errorMessage = validation.message || responseText || `ZATCA HTTP ${zatcaResponse.status}`;
-  if (zatcaResponse.status >= 500 || zatcaResponse.status === 409 || zatcaResponse.status === 429) {
+  // تحديد الطلبات: لم تصل إعادةُ الإرسال ZATCA — تبقى «غير محسومة» (نتيجة
+  // الإرسال الأوّل ما زالت مجهولة) حتى يحين الموعد
+  if (isRateLimited(zatcaResponse.status, responseText)) {
+    const until = getRateLimitUntil(zatcaResponse, responseData);
+    const message = rateLimitMessage(until);
+    await touchLog(message, until);
+    return respond(
+      { error: `${message}. الفاتورة ما زالت «غير محسومة».`, status: "ambiguous", rate_limited: true, retry_after: until },
+      503,
+    );
+  }
+  if (zatcaResponse.status >= 500 || zatcaResponse.status === 409) {
     await touchLog(`إعادة الإرسال: ${errorMessage}`);
     return respond(
       { error: `ZATCA لم تحسم الطلب (${zatcaResponse.status}) — أعد المحاولة لاحقًا: ${errorMessage}`, status: "ambiguous" },
@@ -338,6 +350,52 @@ function getValidationResult(responseData: any) {
         responseData?.dispositionMessage,
     ),
   };
+}
+
+/**
+ * تحديد عدد الطلبات من بوّابة ZATCA (HTTP 429 · Cloudflare «Error 1015») — 08/12/2026.
+ *
+ * الرفض يقع عند حافة Cloudflare قبل أن يصل الطلبُ ZATCA: لم يُعالَج شيء،
+ * فلا خطر تكرار ولا يُعدّ «رفضًا» للفاتورة. يُسجَّل «تعذّر الإرسال» مع موعد
+ * إعادة، ويُعلَّم بـ RATE_LIMIT_MARK في last_error؛ وما دام موعدٌ معلَّمٌ لم يحِن
+ * لا يُرسل شيءٌ إلى ZATCA من أيّ مسار (المتصفّح، المهمّة المجدولة، الضغط
+ * اليدويّ) — فكلّ طلبٍ إضافيّ أثناء الحظر يمدّده.
+ */
+const RATE_LIMIT_MARK = "ZATCA 429";
+const RATE_LIMIT_MIN_MS = 2 * 60 * 1000;
+const RATE_LIMIT_MAX_MS = 15 * 60 * 1000;
+
+function isRateLimited(status: number, responseText: string) {
+  return status === 429 || (status >= 400 && /error\s*1015|you are being rate limited/i.test(responseText));
+}
+
+function getRateLimitUntil(response: Response, responseData: any) {
+  const reported = [Number(response.headers.get("Retry-After")), Number(responseData?.retry_after)]
+    .filter((seconds) => Number.isFinite(seconds) && seconds > 0)
+    .map((seconds) => seconds * 1000);
+  const waitMs = Math.min(RATE_LIMIT_MAX_MS, Math.max(RATE_LIMIT_MIN_MS, ...reported));
+  return new Date(Date.now() + waitMs).toISOString();
+}
+
+function rateLimitMessage(until: string) {
+  const minutes = Math.max(1, Math.ceil((Date.parse(until) - Date.now()) / 60_000));
+  return `${RATE_LIMIT_MARK} — بوّابة ZATCA تحدّ عدد الطلبات مؤقتًا؛ لم يُعالَج الطلب ولا خطر تكرار. يُعاد بعد نحو ${minutes} دقيقة — لا تضغط الإرسال مرارًا فذلك يمدّد الحظر`;
+}
+
+/** موعد انتهاء آخر تحديدٍ ساري (أو null) — يُفحص قبل أيّ اتصالٍ بـZATCA. */
+async function activeRateLimitUntil(admin: any): Promise<string | null> {
+  const { data, error } = await admin
+    .from("zatca_invoice_submission_logs")
+    .select("retry_after")
+    .gt("retry_after", new Date().toISOString())
+    .like("last_error", `${RATE_LIMIT_MARK}%`)
+    .order("retry_after", { ascending: false })
+    .limit(1);
+  if (error) {
+    console.error("zatca-invoice rate-limit check", error);
+    return null;
+  }
+  return clean(data?.[0]?.retry_after) || null;
 }
 
 function getRetryAfter(response?: Response) {
@@ -1181,6 +1239,21 @@ Deno.serve(async (req) => {
         message: "أُرسلت هذه الفاتورة إلى ZATCA مسبقاً",
       });
     }
+    // ── تحديد الطلبات ساري: لا اتصال بـZATCA حتى يحين الموعد (لا يتغيّر شيء)
+    const rateLimitedUntil = await activeRateLimitUntil(admin);
+    if (rateLimitedUntil) {
+      return respond(
+        {
+          error: `${rateLimitMessage(rateLimitedUntil)}. لم يُرسل شيء.`,
+          status: "rate_limited",
+          rate_limited: true,
+          retry_after: rateLimitedUntil,
+          retryable: true,
+        },
+        503,
+      );
+    }
+
     if (clean(existingLog?.status) === "ambiguous") {
       // حسمٌ بإعادة المستند الموقّع نفسه — بطلبٍ صريح من «فواتير لم تُبلَّغ» (0224)
       if (clean(body.action) === "resolve_ambiguous") {
@@ -1889,6 +1962,31 @@ Deno.serve(async (req) => {
       } catch {
         responseData = {};
       }
+      // تحديد الطلبات: لم يصل ZATCA شيء ⇒ «تعذّر الإرسال» مع موعد إعادة،
+      // والتسلسل يُحرَّر في finally بلا تقدّم ولا إيقاف (كفشل الاتصال قبل الإرسال)
+      if (isRateLimited(zatcaResponse.status, responseText)) {
+        const until = getRateLimitUntil(zatcaResponse, responseData);
+        const message = rateLimitMessage(until);
+        await saveLog({
+          status: "failed",
+          http_status: zatcaResponse.status,
+          request_uuid: uuid,
+          invoice_hash: signed.invoiceHash,
+          icv,
+          previous_pih: previousHash,
+          request_payload: requestPayload,
+          response: responseData,
+          response_text: responseText,
+          retry_after: until,
+          last_error: message,
+        });
+        await setInvoiceStatus("failed", { message });
+        return respond(
+          { error: message, status: "failed", rate_limited: true, retry_after: until, retryable: true },
+          503,
+        );
+      }
+
       const httpAccepted = [200, 202].includes(zatcaResponse.status);
       const validation = getValidationResult(responseData);
       const accepted = httpAccepted && validation.accepted;

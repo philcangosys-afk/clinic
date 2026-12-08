@@ -16,6 +16,8 @@
  *   «لم تُرسل» و«تعذّر الإرسال» بالأقدم. و«مرفوضة» تُعاد كلّ 3 ساعات (قد
  *   تكون صُحّحت) حتى 8 محاولات.
  * — مهلة الدورة ~110 ثانية؛ ما لم يُرسل يُلحق في الدورة التالية.
+ * — تحديد الطلبات من ZATCA (429 · Cloudflare 1015 — 08/12/2026): تتوقّف الدورة
+ *   كلّها عند أوّل `rate_limited`، وبين كلّ طلبين مهلة، والعدد في الدورة أقلّ.
  */
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 
@@ -23,6 +25,10 @@ const PRODUCTION_CONFIRMATION = "SUBMIT_REAL_ZATCA_INVOICE";
 const BUDGET_MS = 110_000;
 const GRACE_MS = 2 * 60 * 1000;
 const MAX_ATTEMPTS = 60;
+/** أقصى ما يُرسل في الدورة الواحدة، والمهلة بين طلبين — كي لا تحدّنا بوّابة ZATCA. */
+const MAX_PER_CYCLE = 20;
+const GAP_MS = 1_500;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const REJECTED_MAX_ATTEMPTS = 8;
 const REJECTED_RETRY_MS = 3 * 60 * 60 * 1000;
 
@@ -61,9 +67,11 @@ Deno.serve(async (req) => {
 
   const stoppedOrgs = new Set<string>();
   const results: { label: string; status: string; error?: string }[] = [];
+  let rateLimited = false;
 
   for (const row of queue) {
     if (Date.now() - started > BUDGET_MS) break;
+    if (results.length >= MAX_PER_CYCLE) break;
     if (stoppedOrgs.has(row.organization_id)) continue;
 
     const attempts = Number(row.attempt_count ?? 0);
@@ -80,8 +88,11 @@ Deno.serve(async (req) => {
       continue;
     }
 
+    if (results.length > 0) await sleep(GAP_MS);
+
     let status = "error";
     let error: string | undefined;
+    let limited = false;
     try {
       const response = await fetch(`${supabaseUrl}/functions/v1/zatca-invoice`, {
         method: "POST",
@@ -97,15 +108,24 @@ Deno.serve(async (req) => {
       const body = await response.json().catch(() => ({}));
       status = String(body?.status ?? (response.ok ? "ok" : `http_${response.status}`));
       if (body?.error) error = String(body.error).slice(0, 300);
+      limited = body?.rate_limited === true || response.status === 429;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
     results.push({ label: row.label, status, ...(error ? { error } : {}) });
 
+    // تحديد الطلبات ⇒ لا طلب آخر في هذه الدورة لأيّ منشأة (البوّابة واحدة)
+    if (limited) {
+      rateLimited = true;
+      break;
+    }
     // غير محسومة باقية ⇒ لا يُرسل شيءٌ بعدها لهذه المنشأة في هذه الدورة
     if (status === "ambiguous") stoppedOrgs.add(row.organization_id);
   }
 
-  console.log("zatca-auto-report", JSON.stringify({ queued: queue.length, processed: results.length, results }));
-  return json({ queued: queue.length, processed: results.length, results });
+  console.log(
+    "zatca-auto-report",
+    JSON.stringify({ queued: queue.length, processed: results.length, rate_limited: rateLimited, results }),
+  );
+  return json({ queued: queue.length, processed: results.length, rate_limited: rateLimited, results });
 });

@@ -22,6 +22,7 @@ const MAX_ATTEMPTS = 20;
  *
  * * «مرفوضة» (خطأ في البيانات) لا تُعاد آليًّا — تُصحَّح ثمّ تُرسل من القائمة.
  * * «غير محسومة» تُوقف الجهاز لدى الخادم؛ فيتوقّف المُبلِّغ ويُنبَّه المستخدم.
+ * * تحديد الطلبات من ZATCA (429): تتوقّف الدورة وتُستأنف في التالية بصمت.
  * * التزامن بين تبويبين أو موظّفَين يحسمه الخادم: سجلّ الإرسال قفلٌ لكلّ
  *   فاتورة، وحجز ICV/PIH ذرّيّ.
  */
@@ -72,6 +73,9 @@ export default function ZatcaAutoReporter() {
           const result = await reportInvoiceToZatca(row.invoice_id);
           if (result.ok) {
             reported += 1;
+          } else if (result.rateLimited) {
+            // البوّابة تحدّ الطلبات — أيّ طلبٍ إضافيّ يمدّد الحظر
+            break;
           } else if (result.ambiguous) {
             halted.current = true;
             toast({
